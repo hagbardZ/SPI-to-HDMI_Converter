@@ -234,6 +234,7 @@ Build the firmware as described above.
 
 ## Acknowledgements
 * This project is heavily built upon and relies on the excellent [pico_hdmi](https://github.com/fliperama86/pico_hdmi) library by [fliperama86](https://github.com/fliperama86), which provides the core video generation, HSTX configurations, and TMDS encoding engine for the Raspberry Pi Pico 2. This project would not have been possible without it.
+* Original implementation and code base inspiration: [SPI2HDMI](https://github.com/DynaMight1124/SPI2HDMI) by **DynaMight1124** — thanks for the code this project is based on.
 
 ---
 
