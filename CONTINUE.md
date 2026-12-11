@@ -12,11 +12,11 @@ One HSTX firmware (RP2350-Tiny, GPIO layout `12-19`) works on **all monitors inc
 - Keep RP2350-Tiny HSTX GPIO layout as in this firmware (`include/pico_hdmi/hstx_pins.h`: CLK=12, D0=14, D1=16, D2=18).
 
 ## Current repo state (2026-12-11)
-- Branch: `master` @ `031281d`, remote: `origin https://github.com/hagbardZ/SPI-to-HDMI_Converter` (nothing pushed since `031281d`/`9cd9b88`)
+- Branch: `master` @ `7f2da12` (+ docs follow-up), remote: `origin https://github.com/hagbardZ/SPI-to-HDMI_Converter`, pushed. **Release v1.1.0 published 2026-12-11:** https://github.com/hagbardZ/SPI-to-HDMI_Converter/releases/tag/v1.1.0 (annotated tag `v1.1.0` → `7f2da12`, asset `spi_to_hdmi_v1.1.0.uf2`). User retest of `e389762e…` passed (TV + sound + EIZO via long-press DVI, NO SIGNAL overlay fix included).
 - **Shipping UF2:** `firmware/spi_to_hdmi_default_hstx.uf2` = `e389762e…` (HDMI-standard toggle build with pause/resync flash fix + NO SIGNAL overlay). Rebuilt default (diagnostics OFF) verified byte-identical.
 - **Checkpoint (pre-investigation revert):** local tag `checkpoint-working-2026-12-11` (stash-commit `947dedd…`) + tarballs `/home/steff/Dokumente/Martendo32/SPI2HDMI-main-WORKING-BACKUP-20261211.tar.gz` (+ `-meta`). Revert: `git reset --hard checkpoint-working-2026-12-11` (restores release HDMI build `c08356c2…` + SLOW/4MA experiment source; untracked `testing/`/`firmware/` UF2s in tree need care — firmware UF2 is tracked and reverts with reset).
 - All investigation/plumbing changes are **uncommitted** working-tree modifications: `CMakeLists.txt`, `README.md`, `src/main.c`, `src/video_output.c`, `src/hstx_packet.c`, `src/hstx_data_island_queue.c`, `include/pico_hdmi/video_output.h`, `include/pico_hdmi/hstx_data_island_queue.h`, `firmware/spi_to_hdmi_default_hstx.uf2`, plus `D .codex/config.toml` (pre-existing). Untracked: `CONTINUE.md`, `testing/` (all test UF2s + `SHA256SUMS.txt`), stale `build_*` dirs and `.orig` backups.
-- **Pending user retest of current shipping build (`e389762e…`):** aspect short-press on moving TV picture (instant, no black), long-press protocol toggle (brief blank/relock, then refreshing picture), power-cycle persistence, EIZO in persisted DVI, HDMI audio on TV (valid-bits fix).
+- **User retest of `e389762e…` PASSED (2026-12-11):** TV picture+sound work, EIZO works after long-press, aspect/protocol toggles behave, NO SIGNAL pre-render fix confirmed. This build was then committed/tagged/released as v1.1.0 (above).
 
 ## What was tested — CORRECTED RECORD
 The original table below was wrong: `testing/640x480-dvi.uf2` and `testing/720p60.uf2` were **byte-identical default builds** (CMake never consumed the intended flags — see dated log). Valid results only:
@@ -41,8 +41,8 @@ Decisive facts: Waveshare demo timing is field-identical to ours (16/96/48, 10/2
 - `gh` CLI installed manually: `/tmp/ghbin/gh_2.106.0_linux_amd64/bin/gh` (may need auth/token).
 
 ## Open items / next steps
-1. **User retest of `e389762e…`** (see Current repo state checklist). Report: aspect press while moving, long-press toggle both ways, persistence across power cycle, EIZO DVI picture refreshing, TV HDMI audio audible.
-2. Commit this working tree when retest passes (separate from checkpoint tag; do not push without asking).
+1. ~~User retest of `e389762e…`~~ — DONE, passed (see Current repo state).
+2. ~~Commit/tag/release~~ — DONE: commit `7f2da12`, annotated tag `v1.1.0`, GitHub release published with UF2 asset (see Current repo state). Checkpoint tag remains local-only by design (not pushed).
 3. Optional follow-ups: README Releases/version bump; delete stale `build_*` dirs and `.orig` backups; consider EDID-adaptive mode only if a future board routes DDC (Martendo currently does not).
 4. Resolved investigations (do not redo): DI placement, AVI contents, preamble/guard, pads/drive/slew, pixel-clock accuracy, EDID mode list, DI encoding correctness — all excluded by diagnostics in the dated log below.
 
