@@ -430,3 +430,7 @@ continues without wipe). **User retest passed; released as v1.1.0.**
   GPIO16 net (unchanged hardware quirk; see LED section above).
 - Shipping UF2: `firmware/spi_to_hdmi_default_hstx.uf2` = `c5e84343…`
   (copy `testing/640x480-toggle-v1.1.1-nobootflash-slow4ma.uf2`).
+- **LED removal recommendation documented** (user-requested): README LED section and
+  the v1.1.1 GitHub release notes now explicitly recommend removing/desoldering the
+  onboard WS2812B on the RP2350-Tiny (DIN tap on shared GPIO16/HSTX-D1− net; removal
+  does not affect TMDS picture). Firmware cannot guarantee LED dark with lane intact.

@@ -118,7 +118,9 @@ If you experience acoustic whine, it is purely mechanical component vibration on
 
 The Waveshare RP2350-Tiny includes an onboard **WS2812B** RGB LED indicator (GPIO16). The firmware does **not** flash it at boot by default (no ≈3 s startup delay, GPIO16 unused for LED purposes). Build with `-DSPI_TO_HDMI_STARTUP_LED=ON` to restore the three-flash (≈1 Hz, before video starts) boot indication.
 
-> **Known quirk — LED may glow randomly during operation:** on this board GPIO16 is shared between the WS2812B data input and HSTX D1− (green TMDS lane). After the boot flash, HSTX owns the pin, so the LED sits on the 252 Mbps TMDS waveform and may latch random colours (sometimes white). This is harmless and not a fault indicator. Do **not** "fix" it by keeping the pin for the LED after boot — holding D1− low visibly destroys the picture (tested). Truly dark LED requires a hardware change (disconnecting the onboard LED).
+> **Known quirk — LED may glow randomly during operation:** on this board GPIO16 is shared between the WS2812B data input and HSTX D1− (green TMDS lane). After the boot flash, HSTX owns the pin, so the LED sits on the 252 Mbps TMDS waveform and may latch random colours (sometimes white). This is harmless and not a fault indicator. Do **not** "fix" it by keeping the pin for the LED after boot — holding D1− low visibly destroys the picture (tested).
+>
+> **Recommendation: remove the onboard LED from the board.** The correct fix is hardware: desolder/remove the WS2812B LED on the RP2350-Tiny module (or otherwise disconnect its DIN from GPIO16). The LED is only an input tap on the GPIO16 net — removing it does not affect the HSTX D1− signal to the HDMI connector or the picture. No firmware setting can both keep the TMDS lane intact and guarantee the LED stays dark, because both share the same wire.
 
 <img width="857" height="528" alt="image" src="https://github.com/user-attachments/assets/2358cc54-48c7-4929-8ac7-530920e1b0aa" />
 
