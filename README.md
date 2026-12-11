@@ -31,27 +31,31 @@ graph TD
     subgraph RetroBridge ["Retro-Bridge (RP2350)"]
         B -->|40 MHz MOSI/DC| D[PIO0 & DMA Ring Buffer]
         C -->|32fs BCK/WS/DAT| E[PIO1 Capture SM]
-        
-        D -->|Frame Buffer Write| F[Core 0 Loop]
-        E -->|Stereo Frame Push| G[Core 1 audio_task]
-        
+        K[Button GPIO22] -->|short=aspect, long=HDMI/DVI| G
+
+        D -->|Frame Buffer Write| F[Core 0 Loop + flash save]
+        E -->|Stereo Frame Push| G[Core 1 audio_task + button]
+
         G -->|"1. I2S Alignment + Profile Gain"| H[DSP Pipeline]
         H -->|2. DC Blocker| H
         H -->|3. LERP SRC to 48kHz| H
         H -->|4. Adaptive 4-Stage LPF| H
-        
-        F -->|Scanline Callback| I[Core 1 HSTX HDMI Out]
-        H -->|HDMI Data Island| I
+
+        G -->|toggle request| F
+        F -->|persist mode record| L[Flash last sector]
+
+        F -->|Scanline Callback + NO SIGNAL overlay| I[Core 1 HSTX Out]
+        H -->|HDMI Data Island, HDMI mode only| I
     end
 
     I -->|TMDS Pairs| J[HDMI Monitor / TV]
 ```
 
 ### Video Pipeline
-Core 0 runs the SPI state machine parser. Pixel bytes are transferred through a 16KB DMA ring buffer to absorb high-speed bursts while the parser updates the framebuffer. It decodes standard display commands (0x2A for column address, 0x2B for row address, and 0x2C for RAM write) and populates a 320x240 RGB565 framebuffer. Core 1 generates the HDMI output, doubling scanlines and adding pillarboxes if in 4:3 mode.
+Core 0 runs the SPI state machine parser. Pixel bytes are transferred through a 16KB DMA ring buffer to absorb high-speed bursts while the parser updates the framebuffer. It decodes standard display commands (0x2A for column address, 0x2B for row address, and 0x2C for RAM write) and populates a 320x240 RGB565 framebuffer. Core 1 generates the output, doubling scanlines and adding pillarboxes if in 4:3 mode. The scanline callback also composites the red "NO SIGNAL" overlay over the retained last frame after 30 s without SPI data. HDMI↔DVI protocol switching (button long-press) takes effect live by switching command lists; the persisted setting is written to flash by Core 0 with video output briefly paused and resynced around the write.
 
 ### Audio Pipeline
-Core 1 runs the `audio_task` in the scanline blanking intervals. The RP2350 acts as an I2S slave, synchronizing to the host's word select (WS) and bit clock (BCK). The captured samples are aligned and given profile-specific input gain, processed through a DC blocker, converted to 48kHz via a linear phase accumulator, filtered according to the selected profile, and then packed into HDMI Data Island packets.
+Core 1 runs the `audio_task` in its background loop (between DMA scanline interrupts); it also handles the aspect/protocol button (short press = aspect, long press = protocol toggle, persisted via Core 0). The RP2350 acts as an I2S slave, synchronizing to the host's word select (WS) and bit clock (BCK). The captured samples are aligned and given profile-specific input gain, processed through a DC blocker, converted to 48kHz via a linear phase accumulator, filtered according to the selected profile, and then packed into HDMI Data Island packets (HDMI mode only; in DVI mode no islands are sent and the queue is reset on toggle).
 
 ---
 
@@ -79,6 +83,8 @@ There is exactly one supported backend: the RP2350 **HSTX** peripheral (`pico_hd
 | **HDMI TX2-** | **18** | TX2- | Red Channel (Negative) |
 | **HDMI TX2+** | **19** | TX2+ | Red Channel (Positive) |
 | **ASPECT BTN**| **22** | BTN | Grounding button: short press toggles 4:3/16:9 aspect, long press (≥1.2 s) toggles HDMI/DVI output protocol (persisted) |
+| **UART TX** | **28** | UART TX | Diagnostics stdio output (only with `SPI_TO_HDMI_DIAGNOSTICS=ON`) |
+| **UART RX** | **29** | UART RX | Diagnostics stdio input (only with `SPI_TO_HDMI_DIAGNOSTICS=ON`) |
 
 Build the default HSTX UF2:
 
