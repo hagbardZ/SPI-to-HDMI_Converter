@@ -13,7 +13,7 @@ One HSTX firmware (RP2350-Tiny, GPIO layout `12-19`) works on **all monitors inc
 
 ## Current repo state (2026-12-11)
 - Branch: `master` @ `7f2da12` (+ docs follow-up), remote: `origin https://github.com/hagbardZ/SPI-to-HDMI_Converter`, pushed. **Release v1.1.0 published 2026-12-11:** https://github.com/hagbardZ/SPI-to-HDMI_Converter/releases/tag/v1.1.0 (annotated tag `v1.1.0` → `7f2da12`, asset `spi_to_hdmi_v1.1.0.uf2`). User retest of `e389762e…` passed (TV + sound + EIZO via long-press DVI, NO SIGNAL overlay fix included).
-- **Shipping UF2:** `firmware/spi_to_hdmi_default_hstx.uf2` = `e389762e…` (HDMI-standard toggle build with pause/resync flash fix + NO SIGNAL overlay). Rebuilt default (diagnostics OFF) verified byte-identical.
+- **Shipping UF2:** `firmware/spi_to_hdmi_default_hstx.uf2` = `c5e84343…` (v1.1.1: HDMI-standard toggle build with pause/resync flash fix + NO SIGNAL overlay, boot LED flash OFF by default). Rebuilt default (diagnostics OFF) verified byte-identical.
 - **Checkpoint (pre-investigation revert):** local tag `checkpoint-working-2026-12-11` (stash-commit `947dedd…`) + tarballs `/home/steff/Dokumente/Martendo32/SPI2HDMI-main-WORKING-BACKUP-20261211.tar.gz` (+ `-meta`). Revert: `git reset --hard checkpoint-working-2026-12-11` (restores release HDMI build `c08356c2…` + SLOW/4MA experiment source; untracked `testing/`/`firmware/` UF2s in tree need care — firmware UF2 is tracked and reverts with reset).
 - All investigation/plumbing changes are **uncommitted** working-tree modifications: `CMakeLists.txt`, `README.md`, `src/main.c`, `src/video_output.c`, `src/hstx_packet.c`, `src/hstx_data_island_queue.c`, `include/pico_hdmi/video_output.h`, `include/pico_hdmi/hstx_data_island_queue.h`, `firmware/spi_to_hdmi_default_hstx.uf2`, plus `D .codex/config.toml` (pre-existing). Untracked: `CONTINUE.md`, `testing/` (all test UF2s + `SHA256SUMS.txt`), stale `build_*` dirs and `.orig` backups.
 - **User retest of `e389762e…` PASSED (2026-12-11):** TV picture+sound work, EIZO works after long-press, aspect/protocol toggles behave, NO SIGNAL pre-render fix confirmed. This build was then committed/tagged/released as v1.1.0 (above).
@@ -419,4 +419,14 @@ Shipping UF2: `firmware/spi_to_hdmi_default_hstx.uf2` = `e389762e…`
 (copy `testing/640x480-toggle-nosignal-prerender-ledfix-slow4ma.uf2`).
 Supersedes `913c01b8…` — do not flash. Retest: static picture >30 s (NO SIGNAL
 banner over retained frame, no black), then resume motion (banner clears, picture
-continues without wipe).
+continues without wipe). **User retest passed; released as v1.1.0.**
+
+### Boot LED flash removed by default (v1.1.1, user-requested)
+- `SPI_TO_HDMI_STARTUP_LED` default ON→OFF: no 3× flash, no ~3 s boot delay,
+  GPIO16 never LED-driven by firmware (HSTX owns it from core1 setup). Code path
+  retained, re-enable with `-DSPI_TO_HDMI_STARTUP_LED=ON`. Verified:
+  `led_startup_flash` symbol absent/GC'd in default build.
+- Note: LED may still randomly glow during operation from TMDS on the shared
+  GPIO16 net (unchanged hardware quirk; see LED section above).
+- Shipping UF2: `firmware/spi_to_hdmi_default_hstx.uf2` = `c5e84343…`
+  (copy `testing/640x480-toggle-v1.1.1-nobootflash-slow4ma.uf2`).

@@ -116,7 +116,7 @@ If you experience acoustic whine, it is purely mechanical component vibration on
 
 ### Onboard RGB LED Feedback
 
-The Waveshare RP2350-Tiny includes an onboard **WS2812B** RGB LED indicator (GPIO16). On startup — *before* video starts (≈3 s delay) — the firmware flashes it **three times at ~1 Hz**.
+The Waveshare RP2350-Tiny includes an onboard **WS2812B** RGB LED indicator (GPIO16). The firmware does **not** flash it at boot by default (no ≈3 s startup delay, GPIO16 unused for LED purposes). Build with `-DSPI_TO_HDMI_STARTUP_LED=ON` to restore the three-flash (≈1 Hz, before video starts) boot indication.
 
 > **Known quirk — LED may glow randomly during operation:** on this board GPIO16 is shared between the WS2812B data input and HSTX D1− (green TMDS lane). After the boot flash, HSTX owns the pin, so the LED sits on the 252 Mbps TMDS waveform and may latch random colours (sometimes white). This is harmless and not a fault indicator. Do **not** "fix" it by keeping the pin for the LED after boot — holding D1− low visibly destroys the picture (tested). Truly dark LED requires a hardware change (disconnecting the onboard LED).
 
@@ -192,7 +192,7 @@ Several macros at the top of src/main.c allow you to configure behavior:
   | :--- | :--- | :--- |
   | `SPI_TO_HDMI_VIDEO_MODE` | `640x480` (default), `640x480-bpdi`, `1280x720` | Output timing: CEA 640x480@60 VIC 1; same with data islands moved to an enlarged back porch (front 8/back 56); CEA 1280x720@60 VIC 4 (372 MHz sysclk, positive sync, diagnostic scaling) |
   | `SPI_TO_HDMI_DVI_MODE` | `OFF` (default), `ON` | Compile-time boot protocol: `OFF` = HDMI+audio standard, `ON` = pure DVI silent. A persisted button choice (flash record) overrides this at boot when present |
-  | `SPI_TO_HDMI_STARTUP_LED` | `ON` (default), `OFF` | WS2812B boot flash before video starts (≈3 s delay when ON) |
+  | `SPI_TO_HDMI_STARTUP_LED` | `OFF` (default), `ON` | WS2812B boot flash before video starts (≈3 s delay when ON; OFF = no flash, faster boot) |
   | `SPI_TO_HDMI_PAD_DRIVE` | `4MA` (default), `2MA`, `8MA`, `12MA` | HSTX GPIO drive strength |
   | `SPI_TO_HDMI_PAD_SLEW` | `SLOW` (default), `FAST` | HSTX GPIO slew rate |
   | `SPI_TO_HDMI_SUPPRESS_AVI` | `OFF` (default), `ON` | Diagnostic: never send periodic AVI InfoFrame |
@@ -222,7 +222,7 @@ Several macros at the top of src/main.c allow you to configure behavior:
 ### 3. Compilation
 To build the project, use the standard Raspberry Pi Pico CMake workflow:
 ```bash
-# Configure the build directory (defaults: 640x480 HDMI+audio boot, SLOW/4MA pads, LED flash on)
+# Configure the build directory (defaults: 640x480 HDMI+audio boot, SLOW/4MA pads, LED flash off)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPICO_BOARD=pico2 -DPICO_SDK_PATH=/path/to/pico-sdk
 
 # Build the binary
