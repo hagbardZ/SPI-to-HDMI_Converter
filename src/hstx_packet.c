@@ -273,10 +273,15 @@ int hstx_packet_set_audio_samples(hstx_packet_t *packet, const audio_sample_t *s
         d[4] = right & 0xFF;
         d[5] = (right >> 8) & 0xFF;
 
-        bool p_left = compute_parity3(d[1], d[2], 0);
-        bool p_right = compute_parity3(d[4], d[5], 0);
+        // Subpacket byte 6: bit0/bit4 = channel-valid (A/B), bit3/bit7 = parity.
+        // Valid bits must be set (samples are present) and are included in
+        // the parity calculation, matching libdvi's set_audio_sample().
+        // Previously both were 0, marking every sample invalid.
+        const uint8_t vuc = 1;
+        bool p_left = compute_parity3(d[1], d[2], vuc);
+        bool p_right = compute_parity3(d[4], d[5], vuc);
 
-        d[6] = (p_left << 3) | (p_right << 7);
+        d[6] = (vuc << 0) | (p_left << 3) | (vuc << 4) | (p_right << 7);
         compute_subpacket_parity(packet, i);
     }
 

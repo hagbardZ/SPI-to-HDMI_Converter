@@ -93,6 +93,15 @@ volatile uint32_t video_frame_count = 0;
 // Some monitors have trouble syncing with HDMI Data Islands
 static bool dvi_mode = false; // Default to HDMI mode (full features with audio)
 
+// Flash pause/resume handshake (core0 requests, core1 loop executes).
+static volatile bool flash_pause_req = false;
+static volatile bool flash_resume_req = false;
+static volatile bool flash_paused = false;
+
+void video_output_pause_for_flash(void) { flash_pause_req = true; }
+bool video_output_flash_paused(void) { return flash_paused; }
+void video_output_resume_from_flash(void) { flash_resume_req = true; }
+
 static uint16_t line_buffer[MODE_H_ACTIVE_PIXELS] __attribute__((aligned(4)));
 static uint32_t v_scanline = 2;
 static bool vactive_cmdlist_posted = false;
@@ -135,6 +144,19 @@ static uint32_t vactive_line_dvi[] = {
     HSTX_CMD_RAW_REPEAT | MODE_H_FRONT_PORCH, SYNC_V1_H1, HSTX_CMD_NOP,
     HSTX_CMD_RAW_REPEAT | MODE_H_SYNC_WIDTH,  SYNC_V1_H0, HSTX_CMD_NOP,
     HSTX_CMD_RAW_REPEAT | MODE_H_BACK_PORCH,  SYNC_V1_H1, HSTX_CMD_TMDS | MODE_H_ACTIVE_PIXELS};
+
+#if defined(SPI_TO_HDMI_DIAG_PREAMBLE_ONLY)
+// Diagnostic: DVI active line but with HDMI video preamble + guard band
+// before active video (identical to the HDMI-mode transition). Isolates
+// whether preamble/guard alone breaks strict sinks.
+static uint32_t vactive_line_preamble[] = {
+    HSTX_CMD_RAW_REPEAT | MODE_H_FRONT_PORCH, SYNC_V1_H1, HSTX_CMD_NOP,
+    HSTX_CMD_RAW_REPEAT | MODE_H_SYNC_WIDTH,  SYNC_V1_H0, HSTX_CMD_NOP,
+    HSTX_CMD_RAW_REPEAT | (MODE_H_BACK_PORCH - W_VIDEO_PREAMBLE - W_VIDEO_GUARD_BAND), SYNC_V1_H1, HSTX_CMD_NOP,
+    HSTX_CMD_RAW_REPEAT | W_VIDEO_PREAMBLE, VIDEO_PREAMBLE_V1_H1, HSTX_CMD_NOP,
+    HSTX_CMD_RAW_REPEAT | W_VIDEO_GUARD_BAND, VIDEO_GUARD_BAND,
+    HSTX_CMD_TMDS | MODE_H_ACTIVE_PIXELS};
+#endif
 
 static uint32_t vactive_di_ping[128], vactive_di_pong[128], vactive_di_null[128];
 static uint32_t vactive_di_len, vactive_di_null_len;
@@ -384,8 +406,18 @@ static inline void __scratch_x("")
 
     if (dvi_mode) {
         // Pure DVI: simple active line without Data Islands
+#if defined(SPI_TO_HDMI_DIAG_PREAMBLE_ONLY)
+        ch->read_addr = (uintptr_t)vactive_line_preamble;
+        ch->transfer_count = count_of(vactive_line_preamble);
+#elif defined(SPI_TO_HDMI_DIAG_ACTIVE_NULL_DI)
+        // Diagnostic: active lines carry one null data island (+ video
+        // preamble/guard, as in HDMI mode); blanking/vsync stay pure DVI.
+        ch->read_addr = (uintptr_t)vactive_di_null;
+        ch->transfer_count = vactive_di_null_len;
+#else
         ch->read_addr = (uintptr_t)vactive_line_dvi;
         ch->transfer_count = count_of(vactive_line_dvi);
+#endif
     } else {
         uint32_t *buf = use_pong_buffer ? vactive_di_ping : vactive_di_pong;
         const uint32_t *di_words = hstx_di_queue_get_audio_packet();
@@ -408,14 +440,44 @@ static inline void __scratch_x("")
         (void)send_acr;
         (void)use_pong_buffer;
         (void)scanline;
+#if defined(SPI_TO_HDMI_DIAG_VBLANK_NULL_DI)
+        // Diagnostic: one null data island (preamble+packet, no contents)
+        // on blanking lines only. Active/vsync lines stay pure DVI.
+        ch->read_addr = (uintptr_t)vblank_di_null;
+        ch->transfer_count = vblank_di_null_len;
+#elif defined(SPI_TO_HDMI_DIAG_VBLANK_REAL_DI)
+        // Diagnostic: real audio data islands (queue/silence packets) on
+        // blanking lines only. Active/vsync lines stay pure DVI. Audio
+        // cadence here is diagnostic-only (packets starve), which is fine
+        // for a video-lock test.
+        hstx_di_queue_tick();
+        {
+            const uint32_t *di_words = hstx_di_queue_get_audio_packet();
+            if (di_words) {
+                uint32_t *buf = use_pong_buffer ? vblank_di_ping : vblank_di_pong;
+                vblank_di_len = build_line_with_di(buf, di_words, false, false);
+                ch->read_addr = (uintptr_t)buf;
+                ch->transfer_count = vblank_di_len;
+            } else {
+                ch->read_addr = (uintptr_t)vblank_di_null;
+                ch->transfer_count = vblank_di_null_len;
+            }
+        }
+#else
         ch->read_addr = (uintptr_t)vblank_line_vsync_off;
         ch->transfer_count = count_of(vblank_line_vsync_off);
+#endif
     } else {
         static uint32_t avi_counter = 0;
+#if defined(SPI_TO_HDMI_SUPPRESS_AVI)
+        const bool send_avi = false; // Diagnostic build: isolate AVI vs DI placement.
+#else
+        const bool send_avi = ((avi_counter++ % 120u) == 0u);
+#endif
         if (send_acr) {
             ch->read_addr = (uintptr_t)vblank_acr_vsync_off;
             ch->transfer_count = vblank_acr_vsync_off_len;
-        } else if ((avi_counter++ % 120u) == 0u) {
+        } else if (send_avi) {
             // Periodic AVI InfoFrame for sink compatibility (libdvi alternates in vblank).
             ch->read_addr = (uintptr_t)vblank_avi_infoframe;
             ch->transfer_count = vblank_avi_infoframe_len;
@@ -640,11 +702,22 @@ void video_output_core1_run(void)
         hstx_ctrl_hw->bit[bit + 1] = lane_data_sel_bits;
     }
 
-    // Set GPIO 12-19 to HSTX function (function 0 on RP2350)
+    // Set GPIO 12-19 to HSTX function (function 0 on RP2350).
+    // Drive strength/slew come from CMake (SPI_TO_HDMI_PAD_DRIVE/_SLEW,
+    // passed as SPI_TO_HDMI_GPIO_DRIVE/_SLEW SDK enum values). Defaults
+    // match the previous hardcoded SLOW/4MA experiment so an unconfigured
+    // build keeps that behaviour; libdvi's known-good pad setup is
+    // SLOW/2MA (see SPI_TO_HDMI_PAD_DRIVE=2MA).
+#ifndef SPI_TO_HDMI_GPIO_DRIVE
+#define SPI_TO_HDMI_GPIO_DRIVE GPIO_DRIVE_STRENGTH_4MA
+#endif
+#ifndef SPI_TO_HDMI_GPIO_SLEW
+#define SPI_TO_HDMI_GPIO_SLEW GPIO_SLEW_RATE_SLOW
+#endif
     for (int i = PIN_HSTX_CLK; i <= PIN_HSTX_D2 + 1; ++i) {
         gpio_set_function(i, 0);
-        gpio_set_slew_rate(i, GPIO_SLEW_RATE_FAST);
-        gpio_set_drive_strength(i, GPIO_DRIVE_STRENGTH_12MA);
+        gpio_set_slew_rate(i, (enum gpio_slew_rate)SPI_TO_HDMI_GPIO_SLEW);
+        gpio_set_drive_strength(i, (enum gpio_drive_strength)SPI_TO_HDMI_GPIO_DRIVE);
     }
 
     // DMA Setup
@@ -670,6 +743,28 @@ void video_output_core1_run(void)
     dma_channel_start(DMACH_PING);
 
     while (1) {
+        if (flash_pause_req && !flash_paused) {
+            // Stop output cleanly before core0 writes flash: mask DMA IRQ,
+            // abort both channels, disable HSTX. No in-flight completions.
+            irq_set_enabled(DMA_IRQ_0, false);
+            dma_channel_abort(DMACH_PING);
+            dma_channel_abort(DMACH_PONG);
+            hstx_ctrl_hw->csr &= ~HSTX_CTRL_CSR_EN_BITS;
+            dma_hw->ints0 = (1U << DMACH_PING) | (1U << DMACH_PONG);
+            flash_paused = true;
+            flash_pause_req = false;
+        }
+        if (flash_paused) {
+            if (flash_resume_req) {
+                flash_resume_req = false;
+                flash_paused = false;
+                hstx_resync(); // restart output from frame start (resets scanline state)
+                irq_set_enabled(DMA_IRQ_0, true);
+            } else {
+                tight_loop_contents();
+                continue;
+            }
+        }
         if (background_task) {
             background_task();
         }

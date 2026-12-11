@@ -50,6 +50,13 @@ bool hstx_di_queue_get_hsync_active(void);
 void hstx_di_queue_set_samples_per_line_fp(uint32_t value);
 
 /**
+ * Drop all queued packets and reset the scheduler accumulator.
+ * Call after switching HDMI<->DVI protocol so stale audio packets from
+ * the previous protocol are not played out.
+ */
+void hstx_di_queue_reset(void);
+
+/**
  * Advance the Data Island scheduler by one scanline.
  * Must be called exactly once per scanline in the DMA ISR.
  */

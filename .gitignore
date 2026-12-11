@@ -1,3 +1,6 @@
 build
 build_default
+build_*/
 .vscode/
+testing/
+*.orig

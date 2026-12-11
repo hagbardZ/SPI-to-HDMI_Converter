@@ -93,6 +93,13 @@ uint32_t hstx_di_queue_get_level(void)
     return DI_RING_BUFFER_SIZE + head - tail;
 }
 
+void hstx_di_queue_reset(void)
+{
+    di_ring_head = 0;
+    di_ring_tail = 0;
+    audio_sample_accum = 0;
+}
+
 void __scratch_x("") hstx_di_queue_tick(void)
 {
     audio_sample_accum += samples_per_line_fp;

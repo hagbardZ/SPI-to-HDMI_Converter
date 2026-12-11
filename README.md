@@ -7,7 +7,9 @@ This project converts a Raspberry Pi Pico 2 (RP2350) into a transparent digital-
 ## Features
 * **High-Speed SPI Video Capture:** Efficiently processes 16-bit RGB565 pixel streams at up to 40 MHz SPI clock speeds using RP2350 PIO and DMA.
 * **Scanline-Doubled Video Output:** Upscales a 320x240 LCD output to standard 640x480p (60Hz, VIC 1) using scanline doubling.
-* **Aspect Ratio Modes:** Support for dynamic 4:3 Pillarbox and 16:9 Stretch modes, toggleable via a hardware button.
+* **Aspect Ratio Modes:** Support for dynamic 4:3 Pillarbox and 16:9 Stretch modes, toggleable via a hardware button (**short press**).
+* **HDMI/DVI Output Toggle:** **Long-press** (≥1.2 s) the same button switches between HDMI (with audio data islands) and pure DVI (silent) output. The choice is persisted in flash and restored at boot, so one firmware works on HDMI sinks (TVs) and DVI-input sinks (which reject HDMI data islands). Standard boot without a saved record is HDMI+audio.
+* **NO SIGNAL Overlay:** After 30 s without SPI data, a red "NO SIGNAL" banner is composited over the retained last frame (the framebuffer is *not* wiped), so a paused/static host keeps its picture behind the warning and recovery is instant.
 * **Lookup Table (LUT) Brightness/Gamma Correction:** Enhances readability in dark games (e.g., Doom) using approximately 4.1 KiB of channel-separated lookup tables for gamma correction and shadow boosting without highlight clipping. The full 128 KiB pixel LUT is compiled only when non-default color saturation is requested.
 * **Standard I2S Stereo Audio Capture:** Implements robust edge-triggered Standard I2S capture on a second PIO state machine.
 * **Linear Interpolation Sample Rate Converter (SRC):** Tracks the incoming I2S rate and converts it to the 48kHz HDMI audio standard.
@@ -55,19 +57,9 @@ Core 1 runs the `audio_task` in the scanline blanking intervals. The RP2350 acts
 
 ## Hardware Wiring Guide
 
-### Board profiles
+### Board backend
 
-Select the board/backend at CMake configure time with `-DSPI_TO_HDMI_BOARD=...`:
-
-| Profile | Backend | HDMI/DVI output | Typical target |
-| :--- | :--- | :--- | :--- |
-| `default_hstx` | RP2350 HSTX (`pico_hdmi`) | GPIO12-19 TMDS breakout/connector | Pico 2 / RP2350 boards with HSTX wiring |
-
-The default HSTX backend is the only supported configuration. The RP2350 HSTX peripheral drives the TMDS output on GPIO12-19.
-
-### Default HSTX boards (`default_hstx`)
-
-This profile uses the RP2350 **HSTX** peripheral for HDMI/DVI TMDS output. HSTX is only available on **GPIO12-19**, so use a board/breakout that exposes those pins to an HDMI/DVI connector or TMDS breakout.
+There is exactly one supported backend: the RP2350 **HSTX** peripheral (`pico_hdmi`) driving TMDS on **GPIO12-19**. HSTX is only available on those pins, so use a board/breakout that exposes them to an HDMI/DVI connector or TMDS breakout (e.g. Pico 2 / RP2350-Tiny based boards). Output *mode* variants are selected with the `SPI_TO_HDMI_*` CMake options documented under [Custom Configurations](#2-custom-configurations) — there is no board-profile variable.
 
 | Signal Name | Pico 2 GPIO | Wire Color / PCB Label | Description |
 | :--- | :---: | :---: | :--- |
@@ -86,12 +78,12 @@ This profile uses the RP2350 **HSTX** peripheral for HDMI/DVI TMDS output. HSTX 
 | **HDMI TX1+** | **17** | TX1+ | Green Channel (Positive) |
 | **HDMI TX2-** | **18** | TX2- | Red Channel (Negative) |
 | **HDMI TX2+** | **19** | TX2+ | Red Channel (Positive) |
-| **ASPECT BTN**| **22** | BTN | Grounding button toggles 4:3/16:9 |
+| **ASPECT BTN**| **22** | BTN | Grounding button: short press toggles 4:3/16:9 aspect, long press (≥1.2 s) toggles HDMI/DVI output protocol (persisted) |
 
 Build the default HSTX UF2:
 
 ```bash
-cmake -S . -B build-default -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPI_TO_HDMI_BOARD=default_hstx
+cmake -S . -B build-default -G Ninja -DCMAKE_BUILD_TYPE=Release -DPICO_BOARD=pico2 -DPICO_SDK_PATH=/path/to/pico-sdk
 cmake --build build-default
 ```
 
@@ -101,7 +93,10 @@ The output is `build-default/spi_to_hdmi.uf2`. A prebuilt UF2 is also available 
 
 ## HDMI Compatibility Notes
 
-- **Default HSTX (`default_hstx`)**: uses RP2350 HSTX on GPIO12-19. Recent compatibility improvements include libdvi-aligned AVI InfoFrame fields and periodic AVI repetition during blanking. This improved compatibility on at least one tested TV. For 640x480@60, data islands remain in the hsync pulse when the back porch cannot fit DI+video preamble/guard, so some sinks may still behave differently than with libdvi.
+- **Default HSTX**: uses RP2350 HSTX on GPIO12-19. Recent compatibility improvements include libdvi-aligned AVI InfoFrame fields and periodic AVI repetition during blanking.
+- **DVI-input sinks (important)**: HDMI data islands are *incompatible* with DVI inputs. A DVI receiver extracts sync from lane-0 TMDS control symbols; during data islands lane 0 carries TERC4-encoded header bits instead, so the sink detects a signal (blue LED) but never displays a picture. This was confirmed on an EIZO monitor fed via an HDMI→DVI adapter: every build containing data islands failed there regardless of island placement (hsync vs back porch) or contents, while pure-DVI builds (and the Waveshare `01-DVI` libdvi demo, which sends plain DVI with no EDID interaction) worked. HDMI-input sinks (TVs, Dell) accept both HDMI-with-islands and plain DVI video.
+- **Shipping behaviour**: standard boot is HDMI+audio. **Long-press the aspect button** to switch to pure DVI (silent) for DVI-input sinks; the choice is persisted in flash (last sector) and restored at boot. Switching protocols live pauses video output briefly (~0.1–0.3 s black/relock) while the setting is written. The Waveshare demo's "works everywhere" behaviour is exactly this always-DVI mode, at the cost of HDMI audio.
+- For 640x480@60 in HDMI mode, data islands sit in the hsync pulse because the 48px back porch cannot fit preamble+island+video preamble/guard (54px); a `640x480-bpdi` timing variant (front 8 / back 56) exists via CMake but was not needed once the DVI-input root cause above was identified.
 
 ## Hardware Compatibility & Acoustic Noise Note
 
@@ -121,7 +116,9 @@ If you experience acoustic whine, it is purely mechanical component vibration on
 
 ### Onboard RGB LED Feedback
 
-The Waveshare RP2350-Tiny includes an onboard **WS2812B** RGB LED indicator (GPIO16). On startup the firmware flashes it **three times at ~1 Hz** and then leaves it off.
+The Waveshare RP2350-Tiny includes an onboard **WS2812B** RGB LED indicator (GPIO16). On startup — *before* video starts (≈3 s delay) — the firmware flashes it **three times at ~1 Hz**.
+
+> **Known quirk — LED may glow randomly during operation:** on this board GPIO16 is shared between the WS2812B data input and HSTX D1− (green TMDS lane). After the boot flash, HSTX owns the pin, so the LED sits on the 252 Mbps TMDS waveform and may latch random colours (sometimes white). This is harmless and not a fault indicator. Do **not** "fix" it by keeping the pin for the LED after boot — holding D1− low visibly destroys the picture (tested). Truly dark LED requires a hardware change (disconnecting the onboard LED).
 
 <img width="857" height="528" alt="image" src="https://github.com/user-attachments/assets/2358cc54-48c7-4929-8ac7-530920e1b0aa" />
 
@@ -151,7 +148,7 @@ The audio capture module expects **Standard I2S** (MSB-first, 16-bit stereo, 32f
 ### 2. Custom Configurations
 Several macros at the top of src/main.c allow you to configure behavior:
 
-* **`ASPECTBUTTON`:** Change this to redirect the aspect ratio button toggle pin:
+* **`ASPECTBUTTON`:** Change this to redirect the aspect ratio button pin (GPIO22 default). Short press (<1.2 s, acted on release) toggles 4:3/16:9 aspect; long press (≥1.2 s) toggles HDMI/DVI output protocol and persists it to flash. Aspect is session-only unless a protocol save happens afterwards (it is captured into the record then); protocol choice persists across power cycles.
 * **Core Voltage Regulation:** You can adjust the internal core voltage regulator setting to reduce power consumption or acoustic coil whine on certain third-party RP2350 boards:
   ```c
   #define VREG_VOLTAGE_LEVEL VREG_VOLTAGE_1_20 // Default: 1.20V 
@@ -190,11 +187,23 @@ Several macros at the top of src/main.c allow you to configure behavior:
 
   To support a source that needs different treatment, add a readable rate/aspect rule or a later video-specific override in `audio_profile_select()`. Keep the default unchanged so sources without a special requirement retain the established behaviour. Address windows can represent partial updates as well as full frames, so test menu transitions and gameplay before relying on a new dimension rule.
 
-* **Diagnostics Logging:** Event-driven diagnostics can report video acquisition/loss, stable address-window changes, audio activity, selected audio profiles, PIO stalls, invalid windows, HDMI queue throttling, and a compact health summary every 10 seconds. Transient window activity is counted in the health line without flooding the serial output. Enable the diagnostic code and USB COM port together when configuring the build:
+* **Build-time video options (CMake cache variables):** These are validated at configure time (invalid values are a fatal error) and printed in the configure log as `SPI_TO_HDMI config: ...`. Defaults reproduce the shipping firmware:
+  | Option | Values (default) | Effect |
+  | :--- | :--- | :--- |
+  | `SPI_TO_HDMI_VIDEO_MODE` | `640x480` (default), `640x480-bpdi`, `1280x720` | Output timing: CEA 640x480@60 VIC 1; same with data islands moved to an enlarged back porch (front 8/back 56); CEA 1280x720@60 VIC 4 (372 MHz sysclk, positive sync, diagnostic scaling) |
+  | `SPI_TO_HDMI_DVI_MODE` | `OFF` (default), `ON` | Compile-time boot protocol: `OFF` = HDMI+audio standard, `ON` = pure DVI silent. A persisted button choice (flash record) overrides this at boot when present |
+  | `SPI_TO_HDMI_STARTUP_LED` | `ON` (default), `OFF` | WS2812B boot flash before video starts (≈3 s delay when ON) |
+  | `SPI_TO_HDMI_PAD_DRIVE` | `4MA` (default), `2MA`, `8MA`, `12MA` | HSTX GPIO drive strength |
+  | `SPI_TO_HDMI_PAD_SLEW` | `SLOW` (default), `FAST` | HSTX GPIO slew rate |
+  | `SPI_TO_HDMI_SUPPRESS_AVI` | `OFF` (default), `ON` | Diagnostic: never send periodic AVI InfoFrame |
+  | `SPI_TO_HDMI_DIAG_*` | `OFF` (default) | Mutually exclusive diagnostics (at most one ON; each forces DVI-mode line handling except noted): `DIAG_PREAMBLE_ONLY` (DVI + video preamble/guard), `DIAG_VBLANK_NULL_DI` (null island on blanking lines), `DIAG_ACTIVE_NULL_DI` (null island on active lines), `DIAG_VBLANK_REAL_DI` (real audio islands on blanking lines) |
+  | `SPI_TO_HDMI_DIAGNOSTICS` | `OFF` (default), `ON` | Enables the diagnostics logging below (`ENABLE_DIAGNOSTICS`) |
+
+* **Diagnostics Logging:** Event-driven diagnostics can report video acquisition/loss, stable address-window changes, audio activity, selected audio profiles, PIO stalls, invalid windows, HDMI queue throttling, and a compact health summary every 10 seconds. Transient window activity is counted in the health line without flooding the serial output. Enable diagnostics when configuring the build:
   ```bash
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPI_TO_HDMI_DIAGNOSTICS=ON
   ```
-  Compile, flash, and connect to the Pico 2 using any serial monitor (e.g. PuTTY or Arduino Serial Monitor). A setting such as `115200` baud may be used, although USB CDC does not depend on that baud value. USB writes are limited to 1 ms and deferred until an SPI-idle gap to protect real-time video capture. If a source provides no safe gap, messages may be delayed or omitted rather than interrupting video. Set the option to `OFF` for normal builds; diagnostics and USB serial are then compiled out.
+  Compile, flash, and connect a serial monitor to the UART stdio pins (GPIO28 TX / GPIO29 RX, 115200 baud; USB CDC stdio is disabled in this project). Diagnostic writes are deferred until an SPI-idle gap to protect real-time video capture. If a source provides no safe gap, messages may be delayed or omitted rather than interrupting video. Set the option to `OFF` for normal builds; diagnostics are then compiled out (default binary is byte-identical either way when OFF).
 
   The compact `HEALTH` fields are:
 
@@ -213,19 +222,19 @@ Several macros at the top of src/main.c allow you to configure behavior:
 ### 3. Compilation
 To build the project, use the standard Raspberry Pi Pico CMake workflow:
 ```bash
-# Configure the build directory
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+# Configure the build directory (defaults: 640x480 HDMI+audio boot, SLOW/4MA pads, LED flash on)
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPICO_BOARD=pico2 -DPICO_SDK_PATH=/path/to/pico-sdk
 
 # Build the binary
 cmake --build build --config Release
 ```
-This produces `build/spi_to_hdmi.uf2` which can be flashed onto your Pico 2.
+This produces `build/spi_to_hdmi.uf2` which can be flashed onto your Pico 2. A prebuilt copy of the default configuration is at `firmware/spi_to_hdmi_default_hstx.uf2`.
 
-To select a board pinout/profile at configure time:
+CMake cache options (`SPI_TO_HDMI_VIDEO_MODE`, `SPI_TO_HDMI_DVI_MODE`, `SPI_TO_HDMI_PAD_DRIVE`, `SPI_TO_HDMI_PAD_SLEW`, diagnostics, ...) are documented under [Custom Configurations](#2-custom-configurations) above; check the `SPI_TO_HDMI config:` line in the configure log to confirm what was actually built. Example — always-DVI boot (Waveshare-demo behaviour, silent):
 
 ```bash
-# Default HSTX GPIO12-19 boards (Pico 2, etc.)
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPI_TO_HDMI_BOARD=default_hstx
+cmake -S . -B build-dvi -G Ninja -DCMAKE_BUILD_TYPE=Release -DPICO_BOARD=pico2 -DPICO_SDK_PATH=/path/to/pico-sdk -DSPI_TO_HDMI_DVI_MODE=ON
+cmake --build build-dvi
 ```
 
 Build the firmware as described above.

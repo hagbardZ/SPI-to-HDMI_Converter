@@ -57,9 +57,20 @@
 
 // 640x480 @ 60Hz (VIC 1) - Default mode
 // Pixel clock: 25.2 MHz
+#ifdef MODE_640_BP_DI
+// Back-porch data-island variant: front porch trades 8px to the back porch
+// (16/48 -> 8/56) so preamble+DI+video preamble+guard (54px) fits in the
+// back porch and DI_IN_HSYNC below selects 0. Total (800) and pixel clock
+// are unchanged; active area and sync width are CEA. Some strict sinks
+// appear to reject data islands overlapping the hsync pulse (640x480-bpdi).
+#define MODE_H_FRONT_PORCH 8
+#define MODE_H_SYNC_WIDTH 96
+#define MODE_H_BACK_PORCH 56
+#else
 #define MODE_H_FRONT_PORCH 16
 #define MODE_H_SYNC_WIDTH 96
 #define MODE_H_BACK_PORCH 48
+#endif
 #define MODE_H_ACTIVE_PIXELS 640
 
 #define MODE_V_FRONT_PORCH 10
@@ -162,6 +173,14 @@ bool video_output_get_dvi_mode(void);
  * @param enabled true for DVI mode, false for HDMI mode with audio
  */
 void video_output_set_dvi_mode(bool enabled);
+
+// Clean pause/resume of HSTX+DMA output for flash writes from the other core.
+// Pause takes effect in the core1 loop (DMA aborted, HSTX disabled, DMA IRQ
+// masked); resume resyncs output from frame start. Avoids DMA state desync
+// that a bare multicore lockout causes mid-line.
+void video_output_pause_for_flash(void);
+bool video_output_flash_paused(void);
+void video_output_resume_from_flash(void);
 
 /**
  * Core 1 entry point for video output.

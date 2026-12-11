@@ -9,6 +9,8 @@
 #include "pico/time.h"
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
+#include "hardware/flash.h"
+#include "hardware/regs/addressmap.h"
 #include "hardware/pio.h"
 #include "hardware/vreg.h"
 #include "hardware/structs/bus_ctrl.h"
@@ -56,6 +58,8 @@ static uint16_t correction_b_lut[32];
 // Aspect Ratio Toggle Button GPIO pin
 #define ASPECTBUTTON 22
 #define ASPECT_DEBOUNCE_US 30000u
+#define ASPECT_LONGPRESS_US 1200000u // Hold >= this long: toggle HDMI<->DVI (see audio_task)
+#define SIGNAL_LOSS_TIMEOUT_US 30000000ULL // SPI silence after which the NO SIGNAL overlay appears (last frame stays on screen)
 
 // CMake's SPI_TO_HDMI_DIAGNOSTICS option controls both this code and USB stdio.
 #ifndef ENABLE_DIAGNOSTICS
@@ -89,6 +93,81 @@ static uint8_t last_cmd = 0;
 static int pixel_byte_idx = 0;
 static uint16_t temp_pixel = 0;
 static volatile bool is_4_3 = true;
+static volatile bool has_signal = true; // false only after SIGNAL_LOSS_TIMEOUT_US of SPI silence; scanline overlay reads this
+
+// --- Output-mode persistence (last flash sector) ---------------------------
+// Remembers HDMI-vs-DVI protocol and aspect across power cycles so a single
+// firmware works on both HDMI sinks (TVs, with audio) and DVI sinks (e.g.
+// EIZO DVI input, which rejects HDMI data islands). Short button press =
+// aspect toggle, long press = protocol toggle (see audio_task). The record
+// is written from the core0 main loop (mode_save_pending) with the other
+// core locked out; sector erase happens only on toggle, never per-frame.
+#define MODE_FLASH_MAGIC "SPI2HDMI_MODE2" // 14 bytes (v2: boot standard changed to HDMI+audio; v1 records intentionally ignored)
+static volatile bool mode_save_pending = false;
+static volatile bool mode_save_dvi = false;
+static volatile bool mode_save_aspect43 = true;
+static bool boot_mode_valid = false;
+static bool boot_mode_dvi = false;
+static uint32_t mode_flash_offset = 0; // 0 = persistence unavailable
+static uint8_t mode_page[FLASH_PAGE_SIZE] __attribute__((aligned(256)));
+
+static void mode_persistence_init(void) {
+    uint32_t flash_size = flash_devinfo_size_to_bytes(flash_devinfo_get_cs_size(0));
+    if (flash_size == 0) {
+#ifdef PICO_FLASH_SIZE_BYTES
+        flash_size = PICO_FLASH_SIZE_BYTES;
+#endif
+    }
+#ifdef PICO_FLASH_SIZE_BYTES
+    // SDK flash_range_* asserts offset+count <= PICO_FLASH_SIZE_BYTES (board
+    // header value, e.g. 4MB for pico2). Cap the devinfo size so the assert
+    // can never fire on boards whose physical flash is larger.
+    if (flash_size > PICO_FLASH_SIZE_BYTES) flash_size = PICO_FLASH_SIZE_BYTES;
+#endif
+    if (flash_size < (2u << 20)) return; // implausible; don't risk overwriting firmware
+    mode_flash_offset = flash_size - FLASH_SECTOR_SIZE;
+    const uint8_t *rec = (const uint8_t *)(XIP_BASE + mode_flash_offset);
+    if (memcmp(rec, MODE_FLASH_MAGIC, 14) != 0) return;
+    uint8_t x = 0;
+    for (int i = 0; i < 16; i++) x ^= rec[i];
+    if (x != 0) return; // checksum mismatch (xor of bytes 0..15 must be 0)
+    boot_mode_valid = true;
+    boot_mode_dvi = (rec[14] & 0x01u) != 0;
+    is_4_3 = (rec[14] & 0x02u) != 0;
+}
+
+static void __no_inline_not_in_flash_func(mode_save_now)(void) {
+    if (mode_flash_offset == 0) return;
+    memset(mode_page, 0xFF, sizeof(mode_page));
+    memcpy(mode_page, MODE_FLASH_MAGIC, 14);
+    mode_page[14] = (uint8_t)((mode_save_dvi ? 0x01u : 0u) | (mode_save_aspect43 ? 0x02u : 0u));
+    uint8_t x = 0;
+    for (int i = 0; i < 15; i++) x ^= mode_page[i];
+    mode_page[15] = x;
+    // Pause video output cleanly first: a bare lockout mid-line desyncs the
+    // DMA ping-pong/scanline state and blacks out the display permanently.
+    video_output_pause_for_flash();
+    uint32_t t0 = time_us_32();
+    while (!video_output_flash_paused()) {
+        if ((uint32_t)(time_us_32() - t0) > 100000u) {
+            video_output_resume_from_flash();
+            return; // pause never engaged; skip persist rather than hang
+        }
+    }
+    if (multicore_lockout_start_timeout_us(100000)) {
+        flash_range_erase(mode_flash_offset, FLASH_SECTOR_SIZE);
+        flash_range_program(mode_flash_offset, mode_page, FLASH_PAGE_SIZE);
+        multicore_lockout_end_blocking();
+    }
+    video_output_resume_from_flash(); // core1 resyncs output from frame start
+}
+
+static inline void mode_request_save(void) {
+    mode_save_dvi = video_output_get_dvi_mode();
+    mode_save_aspect43 = is_4_3;
+    __dmb();
+    mode_save_pending = true;
+}
 
 // Waveshare RP2350-Tiny onboard WS2812B RGB LED indicator (GPIO16)
 #define LED_PIN 16
@@ -315,6 +394,76 @@ static inline void __scratch_x("") process_spi_byte(uint8_t data, bool is_cmd) {
     }
 }
 
+// "NO SIGNAL" overlay (red on black, 2x font at source x=88,y=112).
+// Rows are pre-rendered ONCE on core0 when signal loss is detected; the
+// scanline IRQ only memcpys one pre-rendered row. (Rendering per-pixel in
+// the IRQ — division + font lookups — overran the line period and wedged
+// the DMA scanline state machine: black/stuck screen after 30 s idle.)
+// The framebuffer/last frame is left untouched, so a paused-but-alive
+// host keeps its picture behind the warning and recovery needs no rebuild.
+#if defined(VIDEO_MODE_1280x720) || defined(VIDEO_MODE_320x240)
+#define OV_TEXT_W 576
+#else
+#define OV_TEXT_W 288
+#endif
+static uint16_t no_signal_rows[16][OV_TEXT_W];
+static uint32_t overlay_x0 = 0;
+static uint32_t overlay_width = 0;
+static bool overlay_rendered_43 = true; // aspect geometry rows were rendered for (640 modes)
+
+static void render_no_signal_overlay(void) {
+    static const uint8_t char_idx[9] = {0, 1, 7, 2, 3, 4, 0, 5, 6}; // "NO SIGNAL" glyphs (font_8x8 order, keep in sync with draw_char_2x)
+    const uint32_t tx0_src = 88, tx1_src = 88 + 9 * 16;
+    uint32_t x0, x1;
+#if defined(VIDEO_MODE_1280x720) || defined(VIDEO_MODE_320x240)
+    x0 = tx0_src * 4; x1 = tx1_src * 4;
+#else
+    if (is_4_3) { x0 = 80 + tx0_src * 3 / 2; x1 = 80 + tx1_src * 3 / 2; }
+    else { x0 = tx0_src * 2; x1 = tx1_src * 2; }
+#endif
+    overlay_x0 = x0;
+    overlay_width = x1 - x0;
+    overlay_rendered_43 = is_4_3;
+    for (uint32_t r = 0; r < 16; r++) {
+        const uint8_t font_row = (uint8_t)(r >> 1);
+        for (uint32_t x = x0; x < x1; x++) {
+            uint32_t src_x;
+#if defined(VIDEO_MODE_1280x720) || defined(VIDEO_MODE_320x240)
+            src_x = x >> 2;
+#else
+            src_x = is_4_3 ? (((x - 80) * 2) / 3) : (x >> 1);
+#endif
+            uint32_t rel = src_x - tx0_src;
+            uint8_t bits = font_8x8[char_idx[rel >> 4]][font_row];
+            no_signal_rows[r][x - x0] = (bits & (0x80u >> ((rel & 15) >> 1))) ? 0xF800u : 0x0000u;
+        }
+    }
+    __dmb();
+}
+
+static inline void overlay_no_signal_text(uint16_t *dst16, uint32_t fb_y) {
+    if (has_signal) return;
+    if (fb_y < 112 || fb_y >= 128) return;
+    memcpy(&dst16[overlay_x0], no_signal_rows[fb_y - 112], overlay_width * sizeof(uint16_t));
+}
+
+#if defined(VIDEO_MODE_1280x720)
+static void __scratch_x("") scanline_callback(uint32_t v_scanline, uint32_t active_line, uint32_t *dst) {
+    (void)v_scanline;
+    (void)is_4_3; // Diagnostic 720p mode: always full-frame 4x3 scaling, no pillarbox toggle.
+    uint32_t fb_y = active_line / 3;
+    if (fb_y >= FB_HEIGHT) { memset(dst, 0, MODE_H_ACTIVE_PIXELS * sizeof(uint16_t)); return; }
+    if (active_line % 3u) return; // Line buffer still holds this source row (x3 vertical).
+
+    uint16_t *dst16 = (uint16_t *)dst;
+    const uint16_t *src = &framebuffer[fb_y * FB_WIDTH];
+    for (int i = 0; i < FB_WIDTH; i++) {
+        uint16_t p = src[i];
+        dst16[i * 4] = p; dst16[i * 4 + 1] = p; dst16[i * 4 + 2] = p; dst16[i * 4 + 3] = p;
+    }
+    overlay_no_signal_text(dst16, fb_y);
+}
+#else
 static void __scratch_x("") scanline_callback(uint32_t v_scanline, uint32_t active_line, uint32_t *dst) {
     (void)v_scanline;
     uint32_t fb_y = active_line >> 1;
@@ -325,6 +474,7 @@ static void __scratch_x("") scanline_callback(uint32_t v_scanline, uint32_t acti
     if (active_line & 1u) return;
 
     const uint16_t *src = &framebuffer[fb_y * FB_WIDTH];
+    uint16_t *dst16 = (uint16_t *)dst; // base pointer; dst cursor advances during fill below
 
     if (is_4_3) {
         for (int i = 0; i < 40; i++) *dst++ = 0;
@@ -342,7 +492,9 @@ static void __scratch_x("") scanline_callback(uint32_t v_scanline, uint32_t acti
             *dst++ = (p0 << 16) | p0; *dst++ = (p1 << 16) | p1;
         }
     }
+    overlay_no_signal_text(dst16, fb_y);
 }
+#endif
 
 // Audio State
 static PIO pio_aud;
@@ -387,17 +539,32 @@ static inline int16_t clamp_i16(int32_t value) {
 void audio_task() {
     uint32_t now = time_us_32();
 
-    // Debounce the aspect-ratio button and toggle only on a stable press.
+    // Aspect/protocol button: short press toggles aspect ratio (on release),
+    // long press (>= ASPECT_LONGPRESS_US) toggles HDMI<->DVI output protocol.
+    // Aspect state is independent of protocol and preserved across toggles.
     static bool raw_btn_last = true;
     static bool stable_btn = true;
     static uint32_t raw_btn_changed_at = 0;
+    static uint32_t stable_pressed_at = 0;
+    static bool long_fired = false;
     bool btn = gpio_get(ASPECTBUTTON);
     if (btn != raw_btn_last) {
         raw_btn_last = btn;
         raw_btn_changed_at = now;
     } else if (btn != stable_btn && (uint32_t)(now - raw_btn_changed_at) >= ASPECT_DEBOUNCE_US) {
         stable_btn = btn;
-        if (!stable_btn) is_4_3 = !is_4_3;
+        if (!stable_btn) {
+            stable_pressed_at = now;
+            long_fired = false;
+        } else if (!long_fired) {
+            is_4_3 = !is_4_3; // short press: aspect toggle (session-only; saving would pause video on every press)
+        }
+    }
+    if (!stable_btn && !long_fired && (uint32_t)(now - stable_pressed_at) >= ASPECT_LONGPRESS_US) {
+        long_fired = true; // long press: protocol toggle (aspect untouched)
+        video_output_set_dvi_mode(!video_output_get_dvi_mode());
+        hstx_di_queue_reset(); // drop stale audio packets from the other protocol
+        mode_request_save();
     }
 
     // Fast Rate Measurement using hardware timer (Independent of video framerate!)
@@ -555,7 +722,20 @@ void audio_task() {
 #define CORE1_READY_MAGIC 0x48444d49u
 
 void core1_main() {
+    multicore_lockout_victim_init(); // required for core0 flash saves; without it lockout handshake hangs forever
+#if defined(VIDEO_MODE_1280x720)
+    video_output_init(1280, 720);
+#else
     video_output_init(640, 480);
+#endif
+#if defined(SPI_TO_HDMI_FORCE_DVI_MODE) || defined(SPI_TO_HDMI_DIAG_PREAMBLE_ONLY) || defined(SPI_TO_HDMI_DIAG_VBLANK_NULL_DI) || \
+    defined(SPI_TO_HDMI_DIAG_ACTIVE_NULL_DI) || defined(SPI_TO_HDMI_DIAG_VBLANK_REAL_DI)
+    video_output_set_dvi_mode(true);
+#endif
+    if (boot_mode_valid) {
+        // Persisted protocol (button long-press) overrides the compile-time default.
+        video_output_set_dvi_mode(boot_mode_dvi);
+    }
     video_output_set_scanline_callback(scanline_callback);
     pico_hdmi_set_audio_sample_rate(48000);
     video_output_set_background_task(audio_task);
@@ -567,8 +747,15 @@ void core1_main() {
 static uint32_t spi_raw_buf[SPI_BUF_SIZE] __attribute__((aligned(16384)));
 
 int main() {
+#if defined(VIDEO_MODE_1280x720)
+    // 720p60: 372 MHz sys / 2 (HSTX clkdiv) / 5 (CSR clkdiv) = 74.4 MHz pixel clock.
+    set_sys_clock_khz(372000, true);
+    clock_configure_int_divider(clk_hstx, 0, CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS, 372000000, 2);
+#else
+    // 640x48060: 252 MHz sys / 2 / 5 = 25.2 MHz pixel clock.
     set_sys_clock_khz(252000, true);
     clock_configure_int_divider(clk_hstx, 0, CLOCKS_CLK_HSTX_CTRL_AUXSRC_VALUE_CLK_SYS, 252000000, 2);
+#endif
 
     stdio_init_all(); init_correction_tables();
 
@@ -601,7 +788,31 @@ int main() {
     sm_config_set_fifo_join(&c_aud, PIO_FIFO_JOIN_RX);
     pio_sm_init(pio_aud, sm_aud, offset_aud, &c_aud);
     pio_sm_set_enabled(pio_aud, sm_aud, true);
-    
+
+#ifndef SPI_TO_HDMI_DISABLE_STARTUP_LED
+    // WS2812B startup flash. This MUST run before core1 starts: LED_PIN (16)
+    // is also HSTX D1-, and pio_gpio_init() switches the pin from HSTX
+    // (function 0) to PIO1. Done here, core1's HSTX setup afterwards
+    // reclaims GPIO16; done after launch (previous behaviour), the LED PIO
+    // stole the pin and held it low (idle side-set), corrupting TMDS D1-.
+    pio_led = pio1;
+    offset_led = pio_add_program(pio_led, &ws2812_program);
+    sm_led = pio_claim_unused_sm(pio_led, true);
+    pio_sm_config c_led = ws2812_program_get_default_config(offset_led);
+    sm_config_set_sideset_pins(&c_led, LED_PIN);
+    sm_config_set_out_shift(&c_led, false, true, 24);
+    sm_config_set_fifo_join(&c_led, PIO_FIFO_JOIN_TX);
+    sm_config_set_clkdiv(&c_led, clock_get_hz(clk_sys) / (800000.0f * (3.0f + 3.0f + 4.0f)));
+    pio_gpio_init(pio_led, LED_PIN);
+    pio_sm_set_consecutive_pindirs(pio_led, sm_led, LED_PIN, 1, true);
+    pio_sm_init(pio_led, sm_led, offset_led, &c_led);
+    pio_sm_set_enabled(pio_led, sm_led, true);
+    led_startup_flash();
+    pio_sm_set_enabled(pio_led, sm_led, false);
+#endif
+
+    mode_persistence_init();
+
     multicore_launch_core1(core1_main);
     if (multicore_fifo_pop_blocking() != CORE1_READY_MAGIC) {
         panic("Unexpected core 1 startup response");
@@ -637,7 +848,7 @@ int main() {
     uint64_t now_us = time_us_64();
     uint64_t last_active_time = now_us;
     uint64_t last_data_time = now_us;
-    bool has_signal = true;
+    // has_signal is file-scope (see top): scanline overlay reads it.
 
 #if ENABLE_DIAGNOSTICS
     const uint64_t diag_event_period_us = 250000ULL;
@@ -677,22 +888,11 @@ int main() {
     const char *diag_last_profile_name = NULL;
 #endif
 
-    // Initialize the onboard WS2812B RGB LED and flash it once at startup.
-    pio_led = pio1;
-    offset_led = pio_add_program(pio_led, &ws2812_program);
-    sm_led = pio_claim_unused_sm(pio_led, true);
-    pio_sm_config c_led = ws2812_program_get_default_config(offset_led);
-    sm_config_set_sideset_pins(&c_led, LED_PIN);
-    sm_config_set_out_shift(&c_led, false, true, 24);
-    sm_config_set_fifo_join(&c_led, PIO_FIFO_JOIN_TX);
-    sm_config_set_clkdiv(&c_led, clock_get_hz(clk_sys) / (800000.0f * (3.0f + 3.0f + 4.0f)));
-    pio_gpio_init(pio_led, LED_PIN);
-    pio_sm_set_consecutive_pindirs(pio_led, sm_led, LED_PIN, 1, true);
-    pio_sm_init(pio_led, sm_led, offset_led, &c_led);
-    pio_sm_set_enabled(pio_led, sm_led, true);
-    led_startup_flash();
-
     while (1) {
+        if (mode_save_pending) {
+            mode_save_pending = false;
+            mode_save_now(); // core1 locked out during erase/programme; brief hold glitch acceptable on toggle
+        }
         now_us = time_us_64();
         uint32_t curr_idx = (dma_hw->ch[dma_chan].write_addr - (uint32_t)spi_raw_buf) / 4;
         if (last_idx != curr_idx) {
@@ -711,8 +911,7 @@ int main() {
             last_active_time = now_us;
             last_data_time = now_us;
             if (!has_signal) {
-                has_signal = true;
-                memset(framebuffer, 0, sizeof(framebuffer));
+                has_signal = true; // overlay clears; last frame retained, new data overwrites in place
             }
             while (last_idx != curr_idx) {
                 uint32_t val = spi_raw_buf[last_idx];
@@ -725,11 +924,15 @@ int main() {
             last_cmd = 0; pixel_byte_idx = 0; last_active_time = now_us;
         }
 
-        // Check for signal loss (10 seconds of no SPI data)
-        if (has_signal && (now_us - last_data_time > 10000000ULL)) {
+        // Signal loss: no SPI words for SIGNAL_LOSS_TIMEOUT_US. The last
+        // frame stays on screen; scanline_callback composites the red
+        // NO SIGNAL overlay while has_signal is false (see overlay helper).
+        if (has_signal && (now_us - last_data_time > SIGNAL_LOSS_TIMEOUT_US)) {
             has_signal = false;
-            memset(framebuffer, 0, sizeof(framebuffer));
-            draw_string_2x("NO SIGNAL", 88, 112, 0xF800, 0x0000); // Red text on black background
+            render_no_signal_overlay(); // core0-side, once; IRQ only memcpys rows
+        }
+        if (!has_signal && overlay_rendered_43 != is_4_3) {
+            render_no_signal_overlay(); // aspect toggled while lost: redo geometry
         }
 
 #if ENABLE_DIAGNOSTICS
